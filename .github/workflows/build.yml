@@ -1,0 +1,132 @@
+name: Build Flutter APK
+run-name: "Build ${{ github.event.inputs.jobId }}"
+
+# Kontrak SAMA dengan workflow bot referensi (SCRIPT_BUILD_QIAN):
+#   inputs: jobId, userId, payload (JSON)  →  artifact APK bernama  apk-<jobId>
+#   payload: { mode, url | zipAssetUrl, buildType, tag }  (+ opsional: perf, engine)
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: "Job ID from Bot"
+        required: true
+      userId:
+        description: "User ID"
+        required: true
+      payload:
+        description: "Build Payload (JSON)"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      PAYLOAD: ${{ github.event.inputs.payload }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: "zulu"
+          java-version: "17"
+
+      - name: Setup Flutter
+        if: ${{ fromJSON(github.event.inputs.payload).engine != 'native' }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.38.0"
+          channel: "stable"
+
+      - name: Prepare Project
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          # payload lewat env (aman dari tanda kutip) — bukan di-echo ke shell
+          printf '%s' "$PAYLOAD" > payload.json
+          cat payload.json
+          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+          if [ -z "$ASSET_URL" ]; then
+            echo "::error::Tidak ada zipAssetUrl atau url di payload. Isi payload:"
+            cat payload.json
+            exit 1
+          fi
+          ENGINE=$(jq -r '.engine // "flutter"' payload.json)
+          BUILD_TYPE=$(jq -r '.buildType // "release"' payload.json)
+          PERF_MODE=$(jq -r '.perf // "low"' payload.json)
+          case "$BUILD_TYPE" in debug|release) ;; *) BUILD_TYPE=release ;; esac
+          echo "ENGINE=$ENGINE" >> "$GITHUB_ENV"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          echo "PERF_MODE=$PERF_MODE" >> "$GITHUB_ENV"
+
+          echo "Downloading project source from: $ASSET_URL"
+          rm -rf project project.zip
+          mkdir -p project
+          if [[ "$ASSET_URL" == *"api.github.com"* ]]; then
+            curl -fL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o project.zip \
+              "$ASSET_URL"
+          else
+            curl -fL -o project.zip "$ASSET_URL"
+          fi
+          unzip -q project.zip -d project
+
+          if [ "$ENGINE" = "native" ]; then
+            PROJECT_ROOT=project
+          else
+            PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml \
+              -not -path "*/.dart_tool/*" -not -path "*/.symlinks/*" -not -path "*/ephemeral/*" -not -path "*/example/*" \
+              | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+            if [ -z "$PUBSPEC" ]; then
+              echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ini project Flutter yang valid."
+              find project -maxdepth 3
+              exit 1
+            fi
+            PROJECT_ROOT=$(dirname "$PUBSPEC")
+          fi
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Detected project root: $PROJECT_ROOT (engine: $ENGINE, type: $BUILD_TYPE)"
+
+      - name: Build APK
+        run: |
+          set -e
+          if [ "$ENGINE" = "native" ]; then
+            # project Android Native (Gradle) — memakai skrip bot
+            PROJECT_DIR="$PROJECT_ROOT" bash "$GITHUB_WORKSPACE/scripts/build-profile.sh"
+          else
+            cd "$PROJECT_ROOT"
+            flutter clean
+            flutter pub get
+            FLAGS=("--$BUILD_TYPE")
+            # perf=fast → ARM64 saja (lebih cepat). perf=low → APK universal (persis workflow referensi)
+            if [ "$PERF_MODE" = "fast" ]; then FLAGS+=(--target-platform android-arm64); fi
+            flutter build apk "${FLAGS[@]}"
+          fi
+
+      - name: Locate APK
+        run: |
+          set -e
+          APK_PATH=$(find "$PROJECT_ROOT" -type f -name "app-${BUILD_TYPE}.apk" -path "*/flutter-apk/*" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::app-${BUILD_TYPE}.apk tidak ditemukan setelah build."
+            find "$PROJECT_ROOT/build" -maxdepth 5 2>/dev/null || true
+            exit 1
+          fi
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          echo "Found APK at: $APK_PATH"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: ${{ env.APK_PATH }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
